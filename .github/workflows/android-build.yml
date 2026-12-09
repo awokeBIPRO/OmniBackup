@@ -73,10 +73,11 @@ jobs:
 
       - name: Verify APK signing certificates
         run: |
+          APKSIGNER="$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
           for apk in android/app/build/outputs/apk/*/*.apk; do
             if [ -f "$apk" ]; then
-              echo "=== Certificate for $apk ==="
-              keytool -printcert -jarfile "$apk" | grep -E "Owner:|Issuer:|Valid from:|SHA256:" || true
+              echo "=== Signature verification for $apk ==="
+              "$APKSIGNER" verify --print-certs --verbose "$apk"
             fi
           done
 
