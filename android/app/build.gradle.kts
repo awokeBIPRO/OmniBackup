@@ -22,11 +22,13 @@ android {
         }
     }
 
+    val keystorePath = System.getenv("KEYSTORE_PATH")
+    val hasSharedKeystore = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
+
     signingConfigs {
-        create("release") {
-            val keystorePath = System.getenv("KEYSTORE_PATH")
-            if (!keystorePath.isNullOrBlank()) {
-                storeFile = file(keystorePath)
+        create("shared") {
+            if (hasSharedKeystore) {
+                storeFile = file(keystorePath!!)
                 storePassword = System.getenv("KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("KEY_ALIAS")
                 keyPassword = System.getenv("KEY_PASSWORD")
@@ -38,6 +40,11 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            signingConfig = if (hasSharedKeystore) {
+                signingConfigs.getByName("shared")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         release {
             isMinifyEnabled = true
@@ -46,10 +53,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = if (!System.getenv("KEYSTORE_PATH").isNullOrBlank()) {
-                signingConfigs.getByName("release")
+            signingConfig = if (hasSharedKeystore) {
+                signingConfigs.getByName("shared")
             } else {
-                // Fall back to debug signing so CI-built release APKs are immediately sideloadable
+                // Fall back to default debug signing only if keystore secret is unavailable (e.g. fork PRs)
                 signingConfigs.getByName("debug")
             }
         }
