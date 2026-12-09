@@ -24,27 +24,29 @@ var (
 )
 
 type BackedUpFile struct {
-	SHA256       string `json:"sha256"`
-	Filename     string `json:"filename"`
-	RelativePath string `json:"relative_path"`
-	StoredPath   string `json:"stored_path"`
-	Size         int64  `json:"size"`
-	MimeType     string `json:"mime_type"`
-	ModifiedAt   int64  `json:"modified_at"`
-	BackedUpAt   int64  `json:"backed_up_at"`
+	SHA256         string `json:"sha256"`
+	OriginalSHA256 string `json:"original_sha256,omitempty"`
+	Filename       string `json:"filename"`
+	RelativePath   string `json:"relative_path"`
+	StoredPath     string `json:"stored_path"`
+	Size           int64  `json:"size"`
+	MimeType       string `json:"mime_type"`
+	ModifiedAt     int64  `json:"modified_at"`
+	BackedUpAt     int64  `json:"backed_up_at"`
 }
 
 type UploadSession struct {
-	UploadID     string `json:"upload_id"`
-	SHA256       string `json:"sha256"`
-	Filename     string `json:"filename"`
-	RelativePath string `json:"relative_path"`
-	Size         int64  `json:"size"`
-	MimeType     string `json:"mime_type"`
-	ModifiedAt   int64  `json:"modified_at"`
-	Offset       int64  `json:"offset"`
-	CreatedAt    int64  `json:"created_at"`
-	UpdatedAt    int64  `json:"updated_at"`
+	UploadID       string `json:"upload_id"`
+	SHA256         string `json:"sha256"`
+	OriginalSHA256 string `json:"original_sha256,omitempty"`
+	Filename       string `json:"filename"`
+	RelativePath   string `json:"relative_path"`
+	Size           int64  `json:"size"`
+	MimeType       string `json:"mime_type"`
+	ModifiedAt     int64  `json:"modified_at"`
+	Offset         int64  `json:"offset"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
 }
 
 type OffsetMismatchError struct {
@@ -65,15 +67,17 @@ type indexData struct {
 }
 
 type Store struct {
-	mu          sync.RWMutex
-	dataDir     string
-	mediaDir    string
-	metaDir     string
-	uploadsDir  string
-	indexPath   string
-	filesByHash map[string]BackedUpFile
-	sessions    map[string]*UploadSession
-	sessionByHash map[string]string
+	mu                  sync.RWMutex
+	dataDir             string
+	mediaDir            string
+	metaDir             string
+	uploadsDir          string
+	indexPath           string
+	filesByHash         map[string]BackedUpFile
+	hashByOriginal      map[string]string
+	sessions            map[string]*UploadSession
+	sessionByHash       map[string]string
+	sessionLocks        map[string]*sync.Mutex
 }
 
 func NewStore(dataDir string) (*Store, error) {
@@ -92,14 +96,16 @@ func NewStore(dataDir string) (*Store, error) {
 	}
 
 	s := &Store{
-		dataDir:       absDir,
-		mediaDir:      mediaDir,
-		metaDir:       metaDir,
-		uploadsDir:    uploadsDir,
-		indexPath:     filepath.Join(metaDir, "index.json"),
-		filesByHash:   make(map[string]BackedUpFile),
-		sessions:      make(map[string]*UploadSession),
-		sessionByHash: make(map[string]string),
+		dataDir:        absDir,
+		mediaDir:       mediaDir,
+		metaDir:        metaDir,
+		uploadsDir:     uploadsDir,
+		indexPath:      filepath.Join(metaDir, "index.json"),
+		filesByHash:    make(map[string]BackedUpFile),
+		hashByOriginal: make(map[string]string),
+		sessions:       make(map[string]*UploadSession),
+		sessionByHash:  make(map[string]string),
+		sessionLocks:   make(map[string]*sync.Mutex),
 	}
 
 	if err := s.loadIndex(); err != nil {
@@ -126,6 +132,11 @@ func (s *Store) loadIndex() error {
 	}
 	if idx.Files != nil {
 		s.filesByHash = idx.Files
+		for h, f := range s.filesByHash {
+			if f.OriginalSHA256 != "" {
+				s.hashByOriginal[strings.ToLower(f.OriginalSHA256)] = h
+			}
+		}
 	}
 	return nil
 }
@@ -195,17 +206,40 @@ func (s *Store) saveSessionLocked(sess *UploadSession) error {
 	return os.Rename(tmpPath, s.sessionMetaPath(sess.UploadID))
 }
 
+func (s *Store) lookupFileLocked(h string) (BackedUpFile, bool) {
+	if f, ok := s.filesByHash[h]; ok {
+		fullPath := filepath.Join(s.mediaDir, filepath.FromSlash(f.StoredPath))
+		if _, err := os.Stat(fullPath); err == nil {
+			return f, true
+		}
+	}
+	if mappedHash, ok := s.hashByOriginal[h]; ok {
+		if f, exists := s.filesByHash[mappedHash]; exists {
+			fullPath := filepath.Join(s.mediaDir, filepath.FromSlash(f.StoredPath))
+			if _, err := os.Stat(fullPath); err == nil {
+				return f, true
+			}
+		}
+	}
+	return BackedUpFile{}, false
+}
+
+func (s *Store) getSessionLockLocked(uploadID string) *sync.Mutex {
+	l, ok := s.sessionLocks[uploadID]
+	if !ok {
+		l = &sync.Mutex{}
+		s.sessionLocks[uploadID] = l
+	}
+	return l
+}
+
 func (s *Store) LookupHash(hash string) (BackedUpFile, bool, *UploadSession) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	h := strings.ToLower(strings.TrimSpace(hash))
-	if f, ok := s.filesByHash[h]; ok {
-		// Verify file still exists on disk
-		fullPath := filepath.Join(s.mediaDir, filepath.FromSlash(f.StoredPath))
-		if _, err := os.Stat(fullPath); err == nil {
-			return f, true, nil
-		}
+	if f, ok := s.lookupFileLocked(h); ok {
+		return f, true, nil
 	}
 	if id, ok := s.sessionByHash[h]; ok {
 		if sess, exists := s.sessions[id]; exists {
@@ -216,18 +250,22 @@ func (s *Store) LookupHash(hash string) (BackedUpFile, bool, *UploadSession) {
 	return BackedUpFile{}, false, nil
 }
 
-func (s *Store) CreateOrResumeUpload(hash, filename, relPath string, size int64, mimeType string, modifiedAt int64) (status string, file *BackedUpFile, session *UploadSession, err error) {
+func (s *Store) CreateOrResumeUpload(hash, originalHash, filename, relPath string, size int64, mimeType string, modifiedAt int64) (status string, file *BackedUpFile, session *UploadSession, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	h := strings.ToLower(strings.TrimSpace(hash))
-	if existing, ok := s.filesByHash[h]; ok {
-		fullPath := filepath.Join(s.mediaDir, filepath.FromSlash(existing.StoredPath))
-		if _, statErr := os.Stat(fullPath); statErr == nil {
+	origH := strings.ToLower(strings.TrimSpace(originalHash))
+
+	if existing, ok := s.lookupFileLocked(h); ok {
+		cp := existing
+		return "already_exists", &cp, nil, nil
+	}
+	if origH != "" {
+		if existing, ok := s.lookupFileLocked(origH); ok {
 			cp := existing
 			return "already_exists", &cp, nil, nil
 		}
-		delete(s.filesByHash, h)
 	}
 
 	if existingID, ok := s.sessionByHash[h]; ok {
@@ -248,16 +286,17 @@ func (s *Store) CreateOrResumeUpload(hash, filename, relPath string, size int64,
 	uploadID := generateID()
 	now := time.Now().Unix()
 	sess := &UploadSession{
-		UploadID:     uploadID,
-		SHA256:       h,
-		Filename:     sanitizeFilename(filename),
-		RelativePath: sanitizeRelativePath(relPath),
-		Size:         size,
-		MimeType:     mimeType,
-		ModifiedAt:   modifiedAt,
-		Offset:       0,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		UploadID:       uploadID,
+		SHA256:         h,
+		OriginalSHA256: origH,
+		Filename:       sanitizeFilename(filename),
+		RelativePath:   sanitizeRelativePath(relPath),
+		Size:           size,
+		MimeType:       mimeType,
+		ModifiedAt:     modifiedAt,
+		Offset:         0,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 
 	// Touch empty .part file
@@ -272,6 +311,7 @@ func (s *Store) CreateOrResumeUpload(hash, filename, relPath string, size int64,
 	}
 
 	s.sessions[uploadID] = sess
+	s.sessionLocks[uploadID] = &sync.Mutex{}
 	if h != "" {
 		s.sessionByHash[h] = uploadID
 	}
@@ -288,127 +328,135 @@ func (s *Store) GetSession(uploadID string) (*UploadSession, error) {
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if info, err := os.Stat(s.partPath(uploadID)); err == nil {
-		sess.Offset = info.Size()
-	}
 	cp := *sess
+	if info, err := os.Stat(s.partPath(uploadID)); err == nil {
+		cp.Offset = info.Size()
+	}
 	return &cp, nil
 }
 
 func (s *Store) AppendChunk(uploadID string, clientOffset int64, body io.Reader) (newOffset int64, completedFile *BackedUpFile, err error) {
 	s.mu.Lock()
-	sess, ok := s.sessions[uploadID]
+	sessPtr, ok := s.sessions[uploadID]
 	if !ok {
 		s.mu.Unlock()
 		return 0, nil, ErrNotFound
 	}
+	sessLock := s.getSessionLockLocked(uploadID)
+	sessCopy := *sessPtr
+	s.mu.Unlock()
+
+	// Serialize writes only for this specific upload so concurrent uploads stream in parallel
+	sessLock.Lock()
+	defer sessLock.Unlock()
+
 	partPath := s.partPath(uploadID)
 	currentOffset := int64(0)
 	if info, statErr := os.Stat(partPath); statErr == nil {
 		currentOffset = info.Size()
 	}
-	sess.Offset = currentOffset
 
 	if clientOffset != currentOffset {
-		s.mu.Unlock()
 		return currentOffset, nil, &OffsetMismatchError{Expected: currentOffset, Received: clientOffset}
 	}
 
-	remaining := sess.Size - currentOffset
+	remaining := sessCopy.Size - currentOffset
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		s.mu.Unlock()
 		return currentOffset, nil, err
 	}
 
-	// Copy chunk while holding lock for this upload (serializes writes to the same upload)
-	// Limit read to remaining + 1 to detect overflow
 	limited := io.LimitReader(body, remaining+1)
 	written, copyErr := io.Copy(f, limited)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 
 	if copyErr != nil {
-		// Keep whatever bytes were safely written so client can resume from actual disk size!
 		if info, statErr := os.Stat(partPath); statErr == nil {
-			sess.Offset = info.Size()
-			sess.UpdatedAt = time.Now().Unix()
-			_ = s.saveSessionLocked(sess)
+			s.mu.Lock()
+			if live, exists := s.sessions[uploadID]; exists {
+				live.Offset = info.Size()
+				live.UpdatedAt = time.Now().Unix()
+				_ = s.saveSessionLocked(live)
+			}
+			s.mu.Unlock()
+			return info.Size(), nil, copyErr
 		}
-		s.mu.Unlock()
-		return sess.Offset, nil, copyErr
+		return currentOffset, nil, copyErr
 	}
 	if closeErr != nil {
-		s.mu.Unlock()
 		return currentOffset, nil, closeErr
 	}
 	_ = syncErr
 
 	if written > remaining {
-		// Truncate back to previous offset
 		_ = os.Truncate(partPath, currentOffset)
-		s.mu.Unlock()
 		return currentOffset, nil, ErrSizeExceeded
 	}
 
 	newOffset = currentOffset + written
-	sess.Offset = newOffset
-	sess.UpdatedAt = time.Now().Unix()
-
-	if newOffset < sess.Size {
-		_ = s.saveSessionLocked(sess)
+	if newOffset < sessCopy.Size {
+		s.mu.Lock()
+		if live, exists := s.sessions[uploadID]; exists {
+			live.Offset = newOffset
+			live.UpdatedAt = time.Now().Unix()
+			_ = s.saveSessionLocked(live)
+		}
 		s.mu.Unlock()
 		return newOffset, nil, nil
 	}
 
-	// Upload complete! Verify SHA-256 hash
+	// Upload complete! Verify SHA-256 hash outside global store lock
 	actualHash, hashErr := hashFile(partPath)
 	if hashErr != nil {
-		s.mu.Unlock()
 		return newOffset, nil, hashErr
 	}
-	if sess.SHA256 != "" && actualHash != sess.SHA256 {
-		// Corrupted upload: remove part file so client can re-upload cleanly
+	if sessCopy.SHA256 != "" && actualHash != sessCopy.SHA256 {
 		_ = os.Remove(partPath)
 		_ = os.Remove(s.sessionMetaPath(uploadID))
+		s.mu.Lock()
 		delete(s.sessions, uploadID)
-		delete(s.sessionByHash, sess.SHA256)
+		delete(s.sessionLocks, uploadID)
+		delete(s.sessionByHash, sessCopy.SHA256)
 		s.mu.Unlock()
-		return 0, nil, fmt.Errorf("%w: expected %s got %s", ErrHashMismatch, sess.SHA256, actualHash)
+		return 0, nil, fmt.Errorf("%w: expected %s got %s", ErrHashMismatch, sessCopy.SHA256, actualHash)
 	}
 
-	// Move to final destination preserving relative folder hierarchy
-	storedRelPath, finalFullPath, moveErr := s.finalizeFileLocked(sess, partPath, actualHash)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	storedRelPath, finalFullPath, moveErr := s.finalizeFileLocked(&sessCopy, partPath, actualHash)
 	if moveErr != nil {
-		s.mu.Unlock()
 		return newOffset, nil, moveErr
 	}
 
-	// Preserve original modification timestamp if provided
-	if sess.ModifiedAt > 0 {
-		mtime := time.Unix(sess.ModifiedAt, 0)
+	if sessCopy.ModifiedAt > 0 {
+		mtime := time.Unix(sessCopy.ModifiedAt, 0)
 		_ = os.Chtimes(finalFullPath, mtime, mtime)
 	}
 
 	record := BackedUpFile{
-		SHA256:       actualHash,
-		Filename:     sess.Filename,
-		RelativePath: sess.RelativePath,
-		StoredPath:   filepath.ToSlash(storedRelPath),
-		Size:         sess.Size,
-		MimeType:     sess.MimeType,
-		ModifiedAt:   sess.ModifiedAt,
-		BackedUpAt:   time.Now().Unix(),
+		SHA256:         actualHash,
+		OriginalSHA256: sessCopy.OriginalSHA256,
+		Filename:       sessCopy.Filename,
+		RelativePath:   sessCopy.RelativePath,
+		StoredPath:     filepath.ToSlash(storedRelPath),
+		Size:           sessCopy.Size,
+		MimeType:       sessCopy.MimeType,
+		ModifiedAt:     sessCopy.ModifiedAt,
+		BackedUpAt:     time.Now().Unix(),
 	}
 	s.filesByHash[actualHash] = record
+	if sessCopy.OriginalSHA256 != "" {
+		s.hashByOriginal[sessCopy.OriginalSHA256] = actualHash
+	}
 	_ = s.saveIndexLocked()
 
-	// Clean up upload session metadata
 	_ = os.Remove(s.sessionMetaPath(uploadID))
 	delete(s.sessions, uploadID)
-	delete(s.sessionByHash, sess.SHA256)
+	delete(s.sessionLocks, uploadID)
+	delete(s.sessionByHash, sessCopy.SHA256)
 
-	s.mu.Unlock()
 	return newOffset, &record, nil
 }
 

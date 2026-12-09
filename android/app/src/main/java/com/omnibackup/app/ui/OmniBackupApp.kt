@@ -41,7 +41,7 @@ import com.omnibackup.app.ui.screens.SettingsScreen
 
 enum class AppTab(val label: String, val icon: ImageVector) {
     DASHBOARD("Backup", Icons.Filled.CloudUpload),
-    GALLERY("Gallery", Icons.Filled.PhotoLibrary),
+    GALLERY("Files", Icons.Filled.PhotoLibrary),
     LOGS("Activity", Icons.Filled.History),
     SETTINGS("Settings", Icons.Filled.Settings)
 }
@@ -54,6 +54,7 @@ fun OmniBackupApp(vm: OmniBackupViewModel = viewModel()) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val batteryReport by vm.batteryReport.collectAsStateWithLifecycle()
     val stats by vm.stats.collectAsStateWithLifecycle()
     val allMedia by vm.allMedia.collectAsStateWithLifecycle()
     val folders by vm.folders.collectAsStateWithLifecycle()
@@ -114,7 +115,7 @@ fun OmniBackupApp(vm: OmniBackupViewModel = viewModel()) {
                     Text(
                         text = when (currentTab) {
                             AppTab.DASHBOARD -> "OmniBackup"
-                            AppTab.GALLERY -> "Media Gallery"
+                            AppTab.GALLERY -> "Files & Gallery"
                             AppTab.LOGS -> "Activity Log"
                             AppTab.SETTINGS -> "Settings"
                         }
@@ -141,6 +142,7 @@ fun OmniBackupApp(vm: OmniBackupViewModel = viewModel()) {
                 AppTab.DASHBOARD -> DashboardScreen(
                     stats = stats,
                     settings = settings,
+                    batteryReport = batteryReport,
                     activeBackup = activeBackup,
                     isScanning = isScanning,
                     connectionState = connectionState,
@@ -171,11 +173,18 @@ fun OmniBackupApp(vm: OmniBackupViewModel = viewModel()) {
                     connectionState = connectionState,
                     onSaveServer = { url, key -> vm.saveServerConfig(url, key) },
                     onTestConnection = { url, key -> vm.testConnection(url, key) },
-                    onAutoBackupChanged = { vm.setAutoBackupEnabled(it) },
+                    onSyncModeChanged = { vm.setSyncMode(it) },
+                    onScheduleTimeChanged = { h, m -> vm.setScheduleTime(h, m) },
                     onWifiOnlyChanged = { vm.setWifiOnly(it) },
                     onChargingOnlyChanged = { vm.setChargingOnly(it) },
                     onChunkSizeChanged = { vm.setChunkSizeKb(it) },
+                    onMaxConcurrentChanged = { vm.setMaxConcurrentUploads(it) },
+                    onTranscodeEnabledChanged = { vm.setTranscodeLargeVideos(it) },
+                    onTranscodeMinSizeChanged = { vm.setTranscodeMinSizeMb(it) },
+                    onTranscodeMaxHeightChanged = { vm.setTranscodeMaxHeight(it) },
                     onToggleFolder = { key, enabled -> vm.toggleFolder(key, enabled) },
+                    onAddCustomFolder = { uri -> vm.addCustomFolder(uri) },
+                    onRemoveCustomFolder = { key -> vm.removeCustomFolder(key) },
                     onScanNow = { vm.scanNow() }
                 )
             }

@@ -37,12 +37,12 @@ enum class LogCategory {
 )
 data class MediaItemEntity(
     @PrimaryKey
-    val id: String, // "ms:<mediaStoreId>" or "file:<canonicalPath>"
+    val id: String, // "ms:<mediaStoreId>", "file:<canonicalPath>", or "saf:<docUri>"
     val contentUri: String, // content://... or file://...
     val displayName: String,
-    val relativePath: String, // e.g., "DCIM/Camera", "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images"
-    val folderKey: String, // normalized folder path without trailing slash
-    val folderDisplayName: String, // e.g., "Camera", "WhatsApp Images"
+    val relativePath: String, // e.g., "DCIM/Camera", "Documents/Taxes", "SignalBackups"
+    val folderKey: String, // normalized folder root key
+    val folderDisplayName: String, // e.g., "Camera", "WhatsApp Images", "Signal Backups"
     val mimeType: String,
     val isVideo: Boolean,
     val sizeBytes: Long,
@@ -54,7 +54,12 @@ data class MediaItemEntity(
     val uploadedBytes: Long = 0L,
     val errorMessage: String? = null,
     val backedUpAt: Long? = null, // epoch millis
-    val serverPath: String? = null
+    val serverPath: String? = null,
+    val isMedia: Boolean = true,
+    val retryCount: Int = 0,
+    val nextRetryAt: Long = 0L, // epoch millis
+    val wasTranscoded: Boolean = false,
+    val transcodedBytes: Long? = null
 )
 
 @Entity(
@@ -66,7 +71,9 @@ data class FolderRuleEntity(
     val displayName: String,
     val enabled: Boolean,
     val isAppMedia: Boolean = false,
-    val itemCount: Int = 0
+    val itemCount: Int = 0,
+    val isCustomFolder: Boolean = false,
+    val treeUri: String? = null // SAF persisted tree URI for user-picked arbitrary folders
 )
 
 @Entity(

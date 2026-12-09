@@ -9,6 +9,7 @@ import com.omnibackup.app.data.db.OmniBackupDatabase
 import com.omnibackup.app.data.prefs.SettingsRepository
 import com.omnibackup.app.sync.BackupEngine
 import com.omnibackup.app.sync.MediaScanner
+import com.omnibackup.app.sync.VideoTranscoder
 
 class OmniBackupApplication : Application(), ImageLoaderFactory {
 
@@ -33,13 +34,19 @@ class OmniBackupApplication : Application(), ImageLoaderFactory {
         )
     }
 
+    val videoTranscoder: VideoTranscoder by lazy {
+        VideoTranscoder(this)
+    }
+
     val backupEngine: BackupEngine by lazy {
         BackupEngine(
             context = this,
             mediaDao = database.mediaItemDao(),
             logDao = database.backupLogDao(),
             scanner = mediaScanner,
-            apiClient = apiClient
+            apiClient = apiClient,
+            transcoder = videoTranscoder,
+            settingsRepository = settingsRepository
         )
     }
 

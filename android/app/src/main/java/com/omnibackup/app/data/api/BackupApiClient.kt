@@ -45,6 +45,7 @@ data class CheckResponse(
 @Serializable
 data class CreateUploadRequest(
     val sha256: String,
+    @SerialName("original_sha256") val originalSha256: String? = null,
     val filename: String,
     @SerialName("relative_path") val relativePath: String,
     val size: Long,

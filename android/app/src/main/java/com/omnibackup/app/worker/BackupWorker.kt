@@ -5,12 +5,14 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.omnibackup.app.OmniBackupApplication
 import com.omnibackup.app.R
+import com.omnibackup.app.data.prefs.SyncMode
 
 class BackupWorker(
     appContext: Context,
@@ -21,6 +23,7 @@ class BackupWorker(
         val app = applicationContext as OmniBackupApplication
         val settings = app.settingsRepository.getSettings()
         val isManual = inputData.getBoolean(KEY_MANUAL_OVERRIDE, false)
+        val isNightly = inputData.getBoolean(KEY_NIGHTLY_SCHEDULE, false)
         val singleItemId = inputData.getString(KEY_SINGLE_ITEM_ID)
 
         if (!isManual && !settings.autoBackupEnabled) {
@@ -29,28 +32,44 @@ class BackupWorker(
 
         ensureNotificationChannel()
         runCatching {
-            setForeground(createForegroundInfo("OmniBackup", "Preparing backup...", 0, 0))
+            setForeground(createForegroundInfo("OmniBackup", "Preparing background backup...", 0, 0))
         }
 
-        val summary = app.backupEngine.runBackup(
-            settings = settings,
-            singleItemId = singleItemId,
-            onProgressNotification = { title, detail, progress, max ->
-                runCatching {
-                    setForeground(createForegroundInfo(title, detail, progress, max))
-                }
+        val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wakeLock = runCatching {
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OmniBackup::WorkerWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L) // Up to 60 min per worker wake
             }
-        )
+        }.getOrNull()
 
-        // Re-arm the content URI trigger watcher so future photos/videos are caught automatically
-        if (settings.autoBackupEnabled) {
+        val summary = try {
+            app.backupEngine.runBackup(
+                settings = settings,
+                singleItemId = singleItemId,
+                ignoreBackoff = isManual,
+                onProgressNotification = { title, detail, progress, max ->
+                    runCatching {
+                        setForeground(createForegroundInfo(title, detail, progress, max))
+                    }
+                }
+            )
+        } finally {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+        }
+
+        // Re-arm watchers & next nightly schedule after every run
+        if (settings.syncMode == SyncMode.INSTANT || settings.syncMode == SyncMode.BOTH) {
             BackupScheduler.scheduleContentTrigger(applicationContext, settings)
         }
+        if (isNightly && (settings.syncMode == SyncMode.SCHEDULED || settings.syncMode == SyncMode.BOTH)) {
+            BackupScheduler.scheduleNightlyRun(applicationContext, settings, forceTomorrow = true)
+        }
 
-        return if (summary.failedCount > 0 && summary.uploadedCount == 0 && !isManual) {
-            Result.retry()
-        } else {
-            Result.success()
+        return when {
+            summary.serverUnreachable && !isManual -> Result.retry()
+            summary.remainingPending > 0 && summary.failedCount > 0 && !isManual -> Result.retry()
+            else -> Result.success()
         }
     }
 
@@ -58,10 +77,10 @@ class BackupWorker(
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Photo & Video Backup",
+            "Photo & File Backup",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Shows progress while OmniBackup uploads photos and videos to your server"
+            description = "Shows progress while OmniBackup uploads files to your server"
         }
         manager.createNotificationChannel(channel)
     }
@@ -96,6 +115,7 @@ class BackupWorker(
         const val CHANNEL_ID = "omnibackup_sync_channel"
         const val NOTIFICATION_ID = 4201
         const val KEY_MANUAL_OVERRIDE = "manual_override"
+        const val KEY_NIGHTLY_SCHEDULE = "nightly_schedule"
         const val KEY_SINGLE_ITEM_ID = "single_item_id"
     }
 }

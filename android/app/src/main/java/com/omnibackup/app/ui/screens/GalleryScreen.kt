@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
@@ -49,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -67,8 +69,8 @@ import java.util.Locale
 private enum class GalleryFilter(val label: String) {
     ALL("All"),
     BACKED_UP("Backed Up"),
-    PENDING("Pending"),
-    FAILED("Failed")
+    PENDING("Queued"),
+    FAILED("Retry")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -153,7 +155,7 @@ fun GalleryScreen(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "No media matches this filter",
+                        text = "No files match this filter",
                         style = MaterialTheme.typography.titleMedium
                     )
                     Spacer(Modifier.height(10.dp))
@@ -207,12 +209,45 @@ private fun MediaThumbnailTile(
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(onClick = onClick)
     ) {
-        AsyncImage(
-            model = item.contentUri,
-            contentDescription = item.displayName,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
-        )
+        if (item.isMedia) {
+            AsyncImage(
+                model = item.contentUri,
+                contentDescription = item.displayName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            // Non-media file tile (Documents, Signal .backup, PDFs, ZIPs, etc.)
+            val ext = item.displayName.substringAfterLast('.', "FILE").uppercase().take(7)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Description,
+                    contentDescription = ext,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(32.dp)
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = ".$ext",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = item.displayName,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
 
         if (item.isVideo) {
             Icon(
@@ -226,7 +261,6 @@ private fun MediaThumbnailTile(
             )
         }
 
-        // Status Badge
         val (icon, tint) = when (item.status) {
             BackupStatus.BACKED_UP -> Icons.Filled.CheckCircle to EmeraldGreen
             BackupStatus.UPLOADING -> Icons.Filled.CloudUpload to SkyBlue
@@ -250,7 +284,6 @@ private fun MediaThumbnailTile(
             )
         }
 
-        // Partial resume progress bar on tile
         if (item.status != BackupStatus.BACKED_UP && item.uploadedBytes > 0L && item.sizeBytes > 0L) {
             LinearProgressIndicator(
                 progress = { (item.uploadedBytes.toFloat() / item.sizeBytes.toFloat()).coerceIn(0f, 1f) },
@@ -277,16 +310,41 @@ private fun MediaDetailSheet(
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        AsyncImage(
-            model = item.contentUri,
-            contentDescription = item.displayName,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(220.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-        )
+        if (item.isMedia) {
+            AsyncImage(
+                model = item.contentUri,
+                contentDescription = item.displayName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(100.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Filled.Description,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = item.mimeType,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        }
 
         Text(
             text = item.displayName,
@@ -298,7 +356,10 @@ private fun MediaDetailSheet(
 
         DetailRow("Status", item.status.name.replace('_', ' '))
         DetailRow("Folder", item.relativePath)
-        DetailRow("Size", BackupEngine.formatBytes(item.sizeBytes))
+        DetailRow("Original Size", BackupEngine.formatBytes(item.sizeBytes))
+        if (item.wasTranscoded && item.transcodedBytes != null) {
+            DetailRow("Uploaded (Transcoded)", "${BackupEngine.formatBytes(item.transcodedBytes)} (original kept)")
+        }
         DetailRow("Modified", dateFormat.format(Date(item.dateModified * 1000L)))
 
         if (item.uploadedBytes > 0L && item.status != BackupStatus.BACKED_UP) {
@@ -308,11 +369,17 @@ private fun MediaDetailSheet(
                 "${BackupEngine.formatBytes(item.uploadedBytes)} / ${BackupEngine.formatBytes(item.sizeBytes)} ($pct%)"
             )
         }
+        if (item.retryCount > 0 && item.status != BackupStatus.BACKED_UP) {
+            val retryTime = if (item.nextRetryAt > System.currentTimeMillis()) {
+                dateFormat.format(Date(item.nextRetryAt))
+            } else "Ready"
+            DetailRow("Backoff Retry", "Attempt #${item.retryCount} • Next: $retryTime")
+        }
         item.serverPath?.let { DetailRow("Server Path", it) }
         item.sha256?.let { DetailRow("SHA-256", "${it.take(16)}...") }
         item.errorMessage?.let {
             Text(
-                text = "Error: $it",
+                text = "Last note: $it",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error
             )

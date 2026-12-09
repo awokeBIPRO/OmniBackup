@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
+import androidx.documentfile.provider.DocumentFile
 import com.omnibackup.app.data.db.BackupLogDao
 import com.omnibackup.app.data.db.BackupLogEntity
 import com.omnibackup.app.data.db.BackupStatus
@@ -39,12 +40,51 @@ class MediaScanner(
     )
     private val videoExtensions = setOf("mp4", "mkv", "mov", "avi", "3gp", "webm", "m4v")
 
+    suspend fun addCustomFolder(treeUri: Uri): FolderRuleEntity = withContext(Dispatchers.IO) {
+        val doc = DocumentFile.fromTreeUri(context, treeUri)
+        val displayName = doc?.name?.takeIf { it.isNotBlank() }
+            ?: deriveFolderLabelFromTreeUri(treeUri)
+        val folderKey = deriveFolderKeyFromTreeUri(treeUri, displayName)
+
+        val rule = FolderRuleEntity(
+            folderKey = folderKey,
+            displayName = displayName,
+            enabled = true,
+            isAppMedia = false,
+            itemCount = 0,
+            isCustomFolder = true,
+            treeUri = treeUri.toString()
+        )
+        folderDao.upsert(rule)
+        logDao.insert(
+            BackupLogEntity(
+                level = LogLevel.INFO,
+                category = LogCategory.SYSTEM,
+                message = "Added custom folder: $displayName",
+                details = folderKey
+            )
+        )
+        rule
+    }
+
+    suspend fun removeCustomFolder(folderKey: String) = withContext(Dispatchers.IO) {
+        folderDao.deleteByKey(folderKey)
+        mediaDao.deleteByFolderKey(folderKey)
+        logDao.insert(
+            BackupLogEntity(
+                level = LogLevel.INFO,
+                category = LogCategory.SYSTEM,
+                message = "Removed custom folder: $folderKey"
+            )
+        )
+    }
+
     suspend fun scanAllMedia(): ScanResult = withContext(Dispatchers.IO) {
         val existingById = mediaDao.getAllSnapshot().associateBy { it.id }
         val existingFolders = folderDao.getAllSnapshot().associateBy { it.folderKey }
 
         val discovered = LinkedHashMap<String, MediaItemEntity>()
-        val seenFileKeys = HashSet<String>() // "relativePath/displayName/size" to avoid duplicates between MediaStore & direct scan
+        val seenFileKeys = HashSet<String>()
 
         // 1. Scan MediaStore Images
         scanMediaStoreCollection(
@@ -73,29 +113,42 @@ class MediaScanner(
             )
         }
 
-        // Compute folder counts & rules
-        val folderGroups = discovered.values.groupBy { it.folderKey }
-        val updatedRules = folderGroups.map { (folderKey, items) ->
-            val existingRule = existingFolders[folderKey]
-            val sample = items.first()
-            val isAppMedia = isAppMediaFolder(folderKey)
-            val defaultEnabled = existingRule?.enabled ?: shouldEnableByDefault(folderKey)
-            FolderRuleEntity(
-                folderKey = folderKey,
-                displayName = existingRule?.displayName ?: sample.folderDisplayName,
-                enabled = defaultEnabled,
-                isAppMedia = isAppMedia,
-                itemCount = items.size
+        // 4. Scan user-selected arbitrary SAF folders (Documents, Signal backups, app folders, etc. — ALL file types!)
+        val customFolders = existingFolders.values.filter { it.isCustomFolder && !it.treeUri.isNullOrBlank() }
+        for (customRule in customFolders) {
+            scanSafCustomFolder(
+                rule = customRule,
+                existingById = existingById,
+                discovered = discovered,
+                seenFileKeys = seenFileKeys
             )
         }
 
-        // Keep previously configured folders even if currently empty (count = 0)
+        // Compute folder counts & rules
+        val folderGroups = discovered.values.groupBy { it.folderKey }
         val mergedRules = LinkedHashMap<String, FolderRuleEntity>()
         for (rule in existingFolders.values) {
             mergedRules[rule.folderKey] = rule.copy(itemCount = 0)
         }
-        for (rule in updatedRules) {
-            mergedRules[rule.folderKey] = rule
+
+        for ((folderKey, items) in folderGroups) {
+            val existingRule = existingFolders[folderKey]
+            val sample = items.first()
+            if (existingRule != null && existingRule.isCustomFolder) {
+                mergedRules[folderKey] = existingRule.copy(itemCount = items.size)
+            } else {
+                val isAppMedia = isAppMediaFolder(folderKey)
+                val defaultEnabled = existingRule?.enabled ?: shouldEnableByDefault(folderKey)
+                mergedRules[folderKey] = FolderRuleEntity(
+                    folderKey = folderKey,
+                    displayName = existingRule?.displayName ?: sample.folderDisplayName,
+                    enabled = defaultEnabled,
+                    isAppMedia = isAppMedia,
+                    itemCount = items.size,
+                    isCustomFolder = false,
+                    treeUri = null
+                )
+            }
         }
 
         // Persist in batches
@@ -105,7 +158,7 @@ class MediaScanner(
         }
         folderDao.upsertAll(mergedRules.values.toList())
 
-        // Remove items that no longer exist on the device (unless already backed up? Keep backed-up or remove stale local refs)
+        // Remove items that no longer exist on the device
         val removedIds = existingById.keys.filter { it !in discovered.keys }
         removedIds.chunked(250).forEach { batch ->
             mediaDao.deleteByIds(batch)
@@ -117,8 +170,8 @@ class MediaScanner(
                 BackupLogEntity(
                     level = LogLevel.INFO,
                     category = LogCategory.SCAN,
-                    message = "Scanned ${allDiscovered.size} media files ($newCount new, ${removedIds.size} removed)",
-                    details = "Discovered ${mergedRules.size} folders"
+                    message = "Scanned ${allDiscovered.size} files ($newCount new, ${removedIds.size} removed)",
+                    details = "Across ${mergedRules.size} folders (${customFolders.size} custom)"
                 )
             )
         }
@@ -129,6 +182,70 @@ class MediaScanner(
             removedItems = removedIds.size,
             foldersDiscovered = mergedRules.size
         )
+    }
+
+    private fun scanSafCustomFolder(
+        rule: FolderRuleEntity,
+        existingById: Map<String, MediaItemEntity>,
+        discovered: MutableMap<String, MediaItemEntity>,
+        seenFileKeys: MutableSet<String>
+    ) {
+        val treeUriStr = rule.treeUri ?: return
+        val rootDoc = runCatching {
+            DocumentFile.fromTreeUri(context, Uri.parse(treeUriStr))
+        }.getOrNull() ?: return
+
+        if (!rootDoc.exists() || !rootDoc.isDirectory) return
+
+        fun walk(dir: DocumentFile, relSubPath: String, depth: Int) {
+            if (depth > 8) return
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+            for (child in children) {
+                val name = child.name ?: continue
+                if (name.startsWith(".trashed", ignoreCase = true) || name == ".nomedia") continue
+
+                if (child.isDirectory) {
+                    val nextSub = if (relSubPath.isBlank()) name else "$relSubPath/$name"
+                    walk(child, nextSub, depth + 1)
+                } else if (child.isFile) {
+                    val sizeBytes = child.length()
+                    if (sizeBytes <= 0L) continue
+
+                    val relPath = if (relSubPath.isBlank()) rule.folderKey else "${rule.folderKey}/$relSubPath"
+                    val dedupKey = "${relPath.lowercase()}/${name.lowercase()}/$sizeBytes"
+                    if (dedupKey in seenFileKeys) continue
+                    seenFileKeys.add(dedupKey)
+
+                    val ext = name.substringAfterLast('.', "").lowercase()
+                    val mimeType = child.type?.takeIf { it.isNotBlank() }
+                        ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                        ?: "application/octet-stream"
+                    val isVideo = mimeType.startsWith("video/") || ext in videoExtensions
+                    val isMedia = isVideo || mimeType.startsWith("image/") || ext in mediaExtensions
+                    val modSec = (child.lastModified() / 1000L).coerceAtLeast(0L)
+                    val uriStr = child.uri.toString()
+                    val entityId = "saf:$uriStr"
+
+                    discovered[entityId] = mergeWithExisting(
+                        existing = existingById[entityId],
+                        id = entityId,
+                        contentUri = uriStr,
+                        displayName = name,
+                        relativePath = relPath,
+                        folderKey = rule.folderKey,
+                        folderDisplayName = rule.displayName,
+                        mimeType = mimeType,
+                        isVideo = isVideo,
+                        isMedia = isMedia,
+                        sizeBytes = sizeBytes,
+                        dateModified = modSec,
+                        dateAdded = modSec
+                    )
+                }
+            }
+        }
+
+        walk(rootDoc, "", 0)
     }
 
     private fun scanMediaStoreCollection(
@@ -186,10 +303,7 @@ class MediaScanner(
 
                     val rawRelPath = when {
                         relPathCol >= 0 -> cursor.getString(relPathCol).orEmpty()
-                        dataCol >= 0 -> {
-                            val full = cursor.getString(dataCol).orEmpty()
-                            extractRelativeDir(full)
-                        }
+                        dataCol >= 0 -> extractRelativeDir(cursor.getString(dataCol).orEmpty())
                         else -> bucketName.orEmpty()
                     }
                     val folderKey = normalizeFolderKey(rawRelPath.ifBlank { bucketName ?: "Unsorted" })
@@ -211,6 +325,7 @@ class MediaScanner(
                         folderDisplayName = folderDisplayName,
                         mimeType = mimeType,
                         isVideo = isVideo,
+                        isMedia = true,
                         sizeBytes = sizeBytes,
                         dateModified = dateModified,
                         dateAdded = dateAdded
@@ -241,7 +356,6 @@ class MediaScanner(
                 .maxDepth(5)
                 .filter { it.isFile && !it.isHidden && it.length() > 0L }
                 .forEach { file ->
-                    // Skip WhatsApp internal stickers/status/thumbnails caches unless user wants images/videos
                     val ext = file.extension.lowercase()
                     if (ext !in mediaExtensions) return@forEach
                     val parentName = file.parentFile?.name.orEmpty()
@@ -279,6 +393,7 @@ class MediaScanner(
                         folderDisplayName = friendlyFolderName(folderKey, file.parentFile?.name),
                         mimeType = mimeType,
                         isVideo = isVideo,
+                        isMedia = true,
                         sizeBytes = sizeBytes,
                         dateModified = modSec,
                         dateAdded = modSec
@@ -297,6 +412,7 @@ class MediaScanner(
         folderDisplayName: String,
         mimeType: String,
         isVideo: Boolean,
+        isMedia: Boolean,
         sizeBytes: Long,
         dateModified: Long,
         dateAdded: Long
@@ -310,10 +426,10 @@ class MediaScanner(
                     relativePath = relativePath,
                     folderKey = folderKey,
                     folderDisplayName = folderDisplayName,
-                    mimeType = mimeType
+                    mimeType = mimeType,
+                    isMedia = isMedia
                 )
             } else {
-                // File was modified locally — clear hash and mark PENDING so updated version backs up
                 existing.copy(
                     contentUri = contentUri,
                     displayName = displayName,
@@ -321,12 +437,18 @@ class MediaScanner(
                     folderKey = folderKey,
                     folderDisplayName = folderDisplayName,
                     mimeType = mimeType,
+                    isVideo = isVideo,
+                    isMedia = isMedia,
                     sizeBytes = sizeBytes,
                     dateModified = dateModified,
                     sha256 = null,
                     status = BackupStatus.PENDING,
                     uploadId = null,
                     uploadedBytes = 0L,
+                    retryCount = 0,
+                    nextRetryAt = 0L,
+                    wasTranscoded = false,
+                    transcodedBytes = null,
                     errorMessage = null
                 )
             }
@@ -341,11 +463,28 @@ class MediaScanner(
             folderDisplayName = folderDisplayName,
             mimeType = mimeType,
             isVideo = isVideo,
+            isMedia = isMedia,
             sizeBytes = sizeBytes,
             dateModified = dateModified,
             dateAdded = dateAdded,
             status = BackupStatus.PENDING
         )
+    }
+
+    private fun deriveFolderKeyFromTreeUri(treeUri: Uri, fallbackName: String): String {
+        val lastSeg = Uri.decode(treeUri.lastPathSegment.orEmpty())
+        val afterColon = lastSeg.substringAfter(':', "").trim('/', '\\')
+        return if (afterColon.isNotBlank()) {
+            normalizeFolderKey(afterColon)
+        } else {
+            "Custom/${normalizeFolderKey(fallbackName)}"
+        }
+    }
+
+    private fun deriveFolderLabelFromTreeUri(treeUri: Uri): String {
+        val lastSeg = Uri.decode(treeUri.lastPathSegment.orEmpty())
+        val afterColon = lastSeg.substringAfter(':', lastSeg).trim('/', '\\')
+        return afterColon.substringAfterLast('/').ifBlank { "Custom Folder" }
     }
 
     private fun normalizeFolderKey(raw: String): String {

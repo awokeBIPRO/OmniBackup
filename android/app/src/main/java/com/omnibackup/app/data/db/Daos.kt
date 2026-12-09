@@ -31,11 +31,25 @@ interface MediaItemDao {
         """
         SELECT m.* FROM media_items m
         INNER JOIN folder_rules f ON m.folderKey = f.folderKey
-        WHERE f.enabled = 1 AND m.status IN ('PENDING', 'UPLOADING', 'FAILED')
-        ORDER BY m.dateModified ASC
+        WHERE f.enabled = 1
+          AND m.status IN ('PENDING', 'UPLOADING', 'FAILED')
+          AND (:ignoreBackoff = 1 OR m.nextRetryAt <= :nowMillis)
+        ORDER BY m.retryCount ASC, m.dateModified ASC
         """
     )
-    suspend fun getPendingForEnabledFolders(): List<MediaItemEntity>
+    suspend fun getPendingForEnabledFolders(
+        nowMillis: Long = System.currentTimeMillis(),
+        ignoreBackoff: Boolean = false
+    ): List<MediaItemEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM media_items m
+        INNER JOIN folder_rules f ON m.folderKey = f.folderKey
+        WHERE f.enabled = 1 AND m.status IN ('PENDING', 'UPLOADING', 'FAILED')
+        """
+    )
+    suspend fun countPendingForEnabledFolders(): Int
 
     @Query(
         """
@@ -84,40 +98,83 @@ interface MediaItemDao {
     @Query(
         """
         UPDATE media_items
+        SET status = 'FAILED',
+            uploadId = :uploadId,
+            uploadedBytes = :uploadedBytes,
+            retryCount = :retryCount,
+            nextRetryAt = :nextRetryAt,
+            errorMessage = :errorMessage
+        WHERE id = :id
+        """
+    )
+    suspend fun recordRetryFailure(
+        id: String,
+        uploadId: String?,
+        uploadedBytes: Long,
+        retryCount: Int,
+        nextRetryAt: Long,
+        errorMessage: String?
+    )
+
+    @Query(
+        """
+        UPDATE media_items
         SET status = 'BACKED_UP',
             uploadId = NULL,
             uploadedBytes = sizeBytes,
             errorMessage = NULL,
+            retryCount = 0,
+            nextRetryAt = 0,
             backedUpAt = :backedUpAt,
-            serverPath = :serverPath
+            serverPath = :serverPath,
+            wasTranscoded = :wasTranscoded,
+            transcodedBytes = :transcodedBytes
         WHERE id = :id
         """
     )
-    suspend fun markBackedUp(id: String, backedUpAt: Long, serverPath: String?)
+    suspend fun markBackedUp(
+        id: String,
+        backedUpAt: Long,
+        serverPath: String?,
+        wasTranscoded: Boolean = false,
+        transcodedBytes: Long? = null
+    )
 
-    @Query("UPDATE media_items SET status = 'PENDING', errorMessage = NULL WHERE id = :id")
+    @Query("UPDATE media_items SET status = 'PENDING', errorMessage = NULL, nextRetryAt = 0 WHERE id = :id")
     suspend fun resetToPending(id: String)
 
-    @Query("UPDATE media_items SET status = 'PENDING', errorMessage = NULL WHERE status = 'FAILED'")
+    @Query("UPDATE media_items SET status = 'PENDING', errorMessage = NULL, retryCount = 0, nextRetryAt = 0 WHERE status = 'FAILED'")
     suspend fun retryAllFailed()
 
     @Query("DELETE FROM media_items WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<String>)
+
+    @Query("DELETE FROM media_items WHERE folderKey = :folderKey")
+    suspend fun deleteByFolderKey(folderKey: String)
 }
 
 @Dao
 interface FolderRuleDao {
-    @Query("SELECT * FROM folder_rules ORDER BY isAppMedia DESC, displayName ASC")
+    @Query("SELECT * FROM folder_rules ORDER BY isCustomFolder DESC, isAppMedia DESC, displayName ASC")
     fun observeAll(): Flow<List<FolderRuleEntity>>
 
     @Query("SELECT * FROM folder_rules")
     suspend fun getAllSnapshot(): List<FolderRuleEntity>
 
+    @Query("SELECT * FROM folder_rules WHERE isCustomFolder = 1")
+    suspend fun getCustomFolders(): List<FolderRuleEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(rules: List<FolderRuleEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(rule: FolderRuleEntity)
+
     @Query("UPDATE folder_rules SET enabled = :enabled WHERE folderKey = :folderKey")
     suspend fun setEnabled(folderKey: String, enabled: Boolean)
+
+    @Query("DELETE FROM folder_rules WHERE folderKey = :folderKey")
+    suspend fun deleteByKey(folderKey: String)
 }
 
 @Dao

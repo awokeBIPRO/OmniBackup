@@ -1,6 +1,8 @@
 package com.omnibackup.app.ui
 
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.omnibackup.app.OmniBackupApplication
@@ -13,6 +15,8 @@ import com.omnibackup.app.data.db.LogCategory
 import com.omnibackup.app.data.db.LogLevel
 import com.omnibackup.app.data.db.MediaItemEntity
 import com.omnibackup.app.data.prefs.BackupSettings
+import com.omnibackup.app.data.prefs.DailyBatteryReport
+import com.omnibackup.app.data.prefs.SyncMode
 import com.omnibackup.app.sync.ActiveBackupState
 import com.omnibackup.app.worker.BackupScheduler
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +40,9 @@ class OmniBackupViewModel(application: Application) : AndroidViewModel(applicati
 
     val settings: StateFlow<BackupSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupSettings())
+
+    val batteryReport: StateFlow<DailyBatteryReport> = settingsRepo.batteryReportFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DailyBatteryReport())
 
     val stats: StateFlow<BackupStatsSummary> = db.mediaItemDao().observeStatsSummary()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupStatsSummary())
@@ -78,12 +85,33 @@ class OmniBackupViewModel(application: Application) : AndroidViewModel(applicati
             _isScanning.value = true
             try {
                 val res = app.mediaScanner.scanAllMedia()
-                _statusMessage.value = "Found ${res.totalDiscovered} media files across ${res.foldersDiscovered} folders (${res.newItems} new)"
+                _statusMessage.value = "Found ${res.totalDiscovered} files across ${res.foldersDiscovered} folders (${res.newItems} new)"
             } catch (ex: Exception) {
                 _statusMessage.value = "Scan failed: ${ex.message}"
             } finally {
                 _isScanning.value = false
             }
+        }
+    }
+
+    fun addCustomFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                app.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val rule = app.mediaScanner.addCustomFolder(treeUri)
+            _statusMessage.value = "Added folder: ${rule.displayName} — scanning..."
+            scanNow()
+        }
+    }
+
+    fun removeCustomFolder(folderKey: String) {
+        viewModelScope.launch {
+            app.mediaScanner.removeCustomFolder(folderKey)
+            _statusMessage.value = "Removed custom folder"
         }
     }
 
@@ -99,11 +127,11 @@ class OmniBackupViewModel(application: Application) : AndroidViewModel(applicati
                 BackupLogEntity(
                     level = LogLevel.INFO,
                     category = LogCategory.SYSTEM,
-                    message = "Manual 'Upload Now' triggered (overriding WiFi/charging limits)"
+                    message = "Manual 'Upload Now' triggered (foreground service, ignoring WiFi/charging limits)"
                 )
             )
             BackupScheduler.triggerUploadNow(app)
-            _statusMessage.value = "Upload started"
+            _statusMessage.value = "Upload started in background service"
         }
     }
 
@@ -124,7 +152,7 @@ class OmniBackupViewModel(application: Application) : AndroidViewModel(applicati
 
     fun pauseUpload() {
         BackupScheduler.cancelActiveBackup(app)
-        _statusMessage.value = "Paused upload — progress saved for resume"
+        _statusMessage.value = "Paused upload — chunk progress saved for resume"
     }
 
     fun toggleFolder(folderKey: String, enabled: Boolean) {
@@ -166,8 +194,18 @@ class OmniBackupViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun setAutoBackupEnabled(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setAutoBackupEnabled(enabled) }
+    fun setSyncMode(mode: SyncMode) {
+        viewModelScope.launch {
+            settingsRepo.setSyncMode(mode)
+            _statusMessage.value = "Sync mode set to ${mode.label}"
+        }
+    }
+
+    fun setScheduleTime(hour: Int, minute: Int) {
+        viewModelScope.launch {
+            settingsRepo.setScheduleTime(hour, minute)
+            _statusMessage.value = "Nightly sync scheduled for %02d:%02d".format(hour, minute)
+        }
     }
 
     fun setWifiOnly(wifiOnly: Boolean) {
@@ -180,6 +218,22 @@ class OmniBackupViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setChunkSizeKb(kb: Int) {
         viewModelScope.launch { settingsRepo.setChunkSizeKb(kb) }
+    }
+
+    fun setMaxConcurrentUploads(count: Int) {
+        viewModelScope.launch { settingsRepo.setMaxConcurrentUploads(count) }
+    }
+
+    fun setTranscodeLargeVideos(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setTranscodeLargeVideos(enabled) }
+    }
+
+    fun setTranscodeMinSizeMb(mb: Int) {
+        viewModelScope.launch { settingsRepo.setTranscodeMinSizeMb(mb) }
+    }
+
+    fun setTranscodeMaxHeight(height: Int) {
+        viewModelScope.launch { settingsRepo.setTranscodeMaxHeight(height) }
     }
 
     fun clearLogs() {

@@ -167,3 +167,70 @@ func TestResumableUploadAndDeduplication(t *testing.T) {
 		t.Fatalf("expected already_exists, got %s", dedupRes.Status)
 	}
 }
+
+func TestTranscodedOriginalHashDeduplication(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv := NewServer(store, "tok")
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	origHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	transcoded := []byte("smaller-transcoded-h264-video-stream")
+	tSum := sha256.Sum256(transcoded)
+	tHash := hex.EncodeToString(tSum[:])
+
+	authReq := func(method, path string, body []byte) *http.Request {
+		req, _ := http.NewRequest(method, ts.URL+path, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer tok")
+		return req
+	}
+
+	createBody, _ := json.Marshal(map[string]any{
+		"sha256":          tHash,
+		"original_sha256": origHash,
+		"filename":        "VID_20261209_1080p.mp4",
+		"relative_path":   "DCIM/Camera",
+		"size":            len(transcoded),
+		"mime_type":       "video/mp4",
+		"modified_at":     1700000000,
+	})
+	resp, err := http.DefaultClient.Do(authReq(http.MethodPost, "/api/v1/uploads", createBody))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	var createRes struct {
+		UploadID string `json:"upload_id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&createRes)
+	resp.Body.Close()
+
+	req := authReq(http.MethodPatch, "/api/v1/uploads/"+createRes.UploadID, transcoded)
+	req.Header.Set("Upload-Offset", "0")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("patch: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	// Checking the ORIGINAL phone video hash must now return backed_up!
+	checkBody, _ := json.Marshal(map[string]any{"hashes": []string{origHash, tHash}})
+	resp, err = http.DefaultClient.Do(authReq(http.MethodPost, "/api/v1/check", checkBody))
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	var checkRes struct {
+		Results []checkItemStatus `json:"results"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&checkRes)
+	resp.Body.Close()
+	if len(checkRes.Results) != 2 || checkRes.Results[0].Status != "backed_up" || checkRes.Results[1].Status != "backed_up" {
+		t.Fatalf("expected both original and transcoded hashes backed_up, got %+v", checkRes.Results)
+	}
+}

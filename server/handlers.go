@@ -137,12 +137,13 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 type createUploadRequest struct {
-	SHA256       string `json:"sha256"`
-	Filename     string `json:"filename"`
-	RelativePath string `json:"relative_path"`
-	Size         int64  `json:"size"`
-	MimeType     string `json:"mime_type"`
-	ModifiedAt   int64  `json:"modified_at"`
+	SHA256         string `json:"sha256"`
+	OriginalSHA256 string `json:"original_sha256,omitempty"`
+	Filename       string `json:"filename"`
+	RelativePath   string `json:"relative_path"`
+	Size           int64  `json:"size"`
+	MimeType       string `json:"mime_type"`
+	ModifiedAt     int64  `json:"modified_at"`
 }
 
 func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +159,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 
 	status, file, sess, err := s.store.CreateOrResumeUpload(
 		req.SHA256,
+		req.OriginalSHA256,
 		req.Filename,
 		req.RelativePath,
 		req.Size,
