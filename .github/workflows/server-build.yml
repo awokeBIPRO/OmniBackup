@@ -1,0 +1,42 @@
+name: Server Test & Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    name: Test & Build Go Server
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Run server tests
+        working-directory: server
+        run: go test -v -race ./...
+
+      - name: Cross-compile static binaries for VPS & NAS
+        working-directory: server
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/omnibackup-server-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/omnibackup-server-linux-arm64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o dist/omnibackup-server-linux-armv7 .
+
+      - name: Upload Server Binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmniBackup-server-binaries
+          path: server/dist/*
+          if-no-files-found: error

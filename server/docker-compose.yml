@@ -1,0 +1,14 @@
+services:
+  omnibackup:
+    build: .
+    container_name: omnibackup-server
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      OMNIBACKUP_ADDR: ":8090"
+      OMNIBACKUP_DATA_DIR: "/data"
+      OMNIBACKUP_API_KEY: "change-me-to-a-long-random-secret"
+    volumes:
+      # Point this to your NAS share or VPS storage directory
+      - ./data:/data

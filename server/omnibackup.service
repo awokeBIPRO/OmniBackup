@@ -1,0 +1,18 @@
+[Unit]
+Description=OmniBackup Personal Photo & Video Backup Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=omnibackup
+Group=omnibackup
+Environment=OMNIBACKUP_ADDR=:8090
+Environment=OMNIBACKUP_DATA_DIR=/srv/omnibackup
+Environment=OMNIBACKUP_API_KEY=change-me-to-a-long-random-secret
+ExecStart=/usr/local/bin/omnibackup-server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
