@@ -52,11 +52,5 @@ A `systemd` unit file is also provided at `server/omnibackup.service`.
 
 All APKs (Debug and Release) are built automatically in **GitHub Actions** via `.github/workflows/android-build.yml`:
 
-1. Open the **Actions** tab in this repository and select **Android APK Build**.
-2. Download `OmniBackup-debug-apk` (for testing) or `OmniBackup-release-apk` (for production) from the workflow run artifacts.
-3. To sign production Release APKs with your own keystore, add these repository secrets in GitHub Settings → Secrets and variables → Actions:
-   - `ANDROID_KEYSTORE_BASE64`
-   - `ANDROID_KEYSTORE_PASSWORD`
-   - `ANDROID_KEY_ALIAS`
-   - `ANDROID_KEY_PASSWORD`
-4. Push a git tag like `v1.0.0` to automatically create a GitHub Release with the APKs attached.
+1. Open the **Releases** page in this repository to download the latest signed Debug or Release APK directly (every build automatically publishes to GitHub Releases and also uploads workflow artifacts).
+2. All APKs (Debug and Release) are signed with the persistent repository signing keystore stored in GitHub Secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) so updates install cleanly over previous builds.
